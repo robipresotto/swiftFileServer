@@ -25,6 +25,8 @@ jobs:
     # instead of a third-party setup action (v2 failed on the runner for
     # reasons we can't read without a token — and one less dependency to
     # keep updated). Verified locally on linux/aarch64: build + 26/26 tests.
+    # NOTE: dependabot does not track workflow `container:` tags — bump this
+    # by hand when the Dockerfile's swift base moves.
     container:
       image: swift:6.1-jammy
     steps:
