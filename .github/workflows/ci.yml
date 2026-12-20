@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '10 7 * * 3'   # Wed 07:10 UTC: focal base rot & SwiftPM drift
+                           # surface here even with no commit (floor-less
+                           # resolution can change under us)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  swift:
+    name: swift
+    runs-on: ubuntu-latest
+    # Official toolchain image as the job container: a first-party toolchain
+    # instead of a third-party setup action (v2 failed on the runner for
+    # reasons we can't read without a token — and one less dependency to
+    # keep updated). Verified locally on linux/aarch64: build + 26/26 tests.
+    # NOTE: dependabot does not track workflow `container:` tags — bump this
+    # by hand when the Dockerfile's swift base moves.
+    container:
+      image: swift:6.1-jammy
+    steps:
+      - uses: actions/checkout@v4
+
+      # The runner mounts the workspace under a different uid than the
+      # container's root user; without this git refuses to operate.
+      - name: Trust the workspace
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Build
+        run: swift build
+
+      - name: Test
+        run: swift test
+
+  image:
+    name: image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The real gate for docker-ecosystem PRs: this repo's release vehicle
+      # is the Dockerfile, so it must actually build (both stages).
+      # Green on the runner (2026-12-20) and end-to-end locally (211 MB).
+      - name: Docker build
+        run: docker build -t swiftfileserver-ci .
