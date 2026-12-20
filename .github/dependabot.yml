@@ -1,0 +1,42 @@
+version: 2
+
+# swiftFileServer: Swift package (one external dependency via Package.swift),
+# pinned Docker bases, tests run through `swift test`.
+updates:
+  - package-ecosystem: "swift"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "sunday"
+      time: "19:00"
+      timezone: Europe/Madrid
+    commit-message:
+      prefix: "deps(swift)"
+    labels: ["dependencies"]
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "sunday"
+      time: "19:00"
+      timezone: Europe/Madrid
+    commit-message:
+      prefix: "deps(docker)"
+    labels: ["dependencies"]
+    cooldown:
+      default-days: 7
+
+  # No workflows yet — this entry activates the moment one exists (e.g. a CI
+  # that runs `swift test`, or a release pipeline building the Docker image).
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "sunday"
+      time: "19:00"
+      timezone: Europe/Madrid
+    commit-message:
+      prefix: "deps(ci)"
+    labels: ["dependencies"]
