@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '10 7 * * 3'   # Wed 07:10 UTC: focal base rot & SwiftPM drift
+                           # surface here even with no commit (floor-less
+                           # resolution can change under us)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  swift:
+    name: swift
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: '6.1'
+
+      - name: Build
+        run: swift build
+
+      - name: Test
+        run: swift test
+
+  image:
+    name: image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The real gate for docker-ecosystem PRs: this repo's release vehicle
+      # is the Dockerfile, so it must actually build (both stages).
+      - name: Docker build
+        run: docker build -t swiftfileserver-ci .
