@@ -1,0 +1,170 @@
+name: Dependabot auto-merge
+
+# Full-auto tier for a PUBLIC repo (free plan allows branch protection + native
+# auto-merge here, unlike the private Presotto repos).
+#
+# TRIGGER CHOICE: `workflow_run`, not `pull_request_target`. On this account
+# every pull_request_target attempt ended in "startup_failure" — with a
+# third-party action and with a rewritten zero-action one — while the same job
+# starts fine on push (50615123838) and on schedule. workflow_run also has
+# better timing: it fires when CI finishes, so we arm only after the gate is
+# green, and it runs base-branch code with no PR checkout.
+#
+# No actions are used at all. Everything goes through the runner's preinstalled
+# gh CLI, with JSON parsed by python3 (gh's --jq echoed raw JSON on the runner).
+#
+# Merge happens only when ALL of: the PR is dependabot's; CI is green; the bump
+# is provably non-major (or CVE/automerge labelled); main is armed with required
+# status checks. Unclassifiable → held for a human. Policy holds exit 0 so the
+# workflow can never email on every PR.
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  arm:
+    name: auto-merge
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
+
+    steps:
+      - name: Arm auto-merge (squash) for non-major dependabot bumps
+        # PR data arrives from the API into variables — never interpolated into
+        # the script body, so a crafted title cannot inject shell or log lines.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_PRS: ${{ toJSON(github.event.workflow_run.pull_requests) }}
+        run: |
+          set -eu
+
+          # Stage notices: log downloads on this account need a token, but
+          # annotations are public — so the run reports how far it got.
+          echo "::notice::stage=start run=$RUN_ID"
+
+          # Prefer the event payload (no token scope needed); fall back to the
+          # REST link endpoint, and if BOTH fail, say so in the annotation —
+          # log downloads need a token here, so diagnostics go via notices.
+          PR=$(printf '%s' "$RUN_PRS" | python3 -c '
+          import sys, json
+          try: d = json.load(sys.stdin)
+          except Exception: d = []
+          print(d[0].get("number", "") if isinstance(d, list) and d else "")' 2>/dev/null || echo '')
+          dbg="payload:${PR:-none}"
+
+          if [ -z "$PR" ]; then
+            apierr=$(gh api "repos/$REPO/actions/runs/$RUN_ID/pulls" 2>&1 >/tmp/prs.json || true)
+            PR=$(python3 -c '
+          import json
+          try: d = json.load(open("/tmp/prs.json"))
+          except Exception: d = []
+          if isinstance(d, dict): d = d.get("pull_requests") or []
+          print(d[0].get("number", "") if d else "")' 2>/dev/null || echo '')
+            dbg="$dbg api:${PR:+$PR}${PR:-$(printf '%s' "${apierr:-empty}" | head -c 90 | tr -d "\r\n")}"
+          fi
+          case "$PR" in ''|*[!0-9]*)
+            echo "::notice::stage=idle reason=no linked PR ($dbg)"
+            exit 0 ;;
+          esac
+          echo "::notice::stage=linked pr=$PR ($dbg)"
+
+          # One call for all fields, then split them out in python.
+          meta=$(gh pr view "$PR" --repo "$REPO" --json author,title,labels,body 2>/dev/null || echo '{}')
+          # gh reports bot authors as "app/dependabot"; the REST API says
+          # "dependabot[bot]". Accept every spelling of the same identity.
+          author=$(printf '%s' "$meta" | python3 -c '
+          import sys, json
+          try: d = json.load(sys.stdin)
+          except Exception: d = {}
+          print((d.get("author") or {}).get("login", ""))')
+          author_norm=$(printf '%s' "$author" | sed -E 's#^app/##; s#\[bot\]$##')
+          if [ "$author_norm" != "dependabot" ]; then
+            echo "::notice::stage=idle pr=$PR reason=author=${author:-unknown}"
+            exit 0
+          fi
+
+          title=$(printf '%s' "$meta" | python3 -c '
+          import sys, json
+          try: d = json.load(sys.stdin)
+          except Exception: d = {}
+          print((d.get("title") or "").replace("\n", " ").replace("\r", " "))')
+          labels=$(printf '%s' "$meta" | python3 -c '
+          import sys, json
+          try: d = json.load(sys.stdin)
+          except Exception: d = {}
+          print(",".join((l.get("name") or "") for l in (d.get("labels") or [])))')
+          # Labels are NOT dependable here: neither repo has the configured
+          # "dependencies" label, so dependabot's PRs arrive unlabelled (PR #1
+          # verified: labels=[]). CVE fixes are detected from the advisory
+          # markers dependabot always writes instead.
+          body=$(printf '%s' "$meta" | python3 -c '
+          import sys, json
+          try: d = json.load(sys.stdin)
+          except Exception: d = {}
+          print(((d.get("body") or "")[:4000]).replace("\r", " "))')
+
+          echo "::notice::stage=classified pr=$PR labels=${labels:-none}"
+
+          # Dependabot titles are machine-generated: "… from <old> to <new>".
+          # Anything unreadable (group PRs, hash pins, non-numeric majors) is a
+          # HOLD — never an arm.
+          old=$(printf '%s\n' "$title" | sed -nE 's/.*[Ff]rom ([^ ]+) to ([^ ]+).*/\1/p' | head -1)
+          new=$(printf '%s\n' "$title" | sed -nE 's/.*[Ff]rom ([^ ]+) to ([^ ]+).*/\2/p' | head -1)
+          om=$(printf '%s' "$old" | sed -E 's/^v//; s/[^0-9].*$//' | head -1)
+          nm=$(printf '%s' "$new" | sed -E 's/^v//; s/[^0-9].*$//' | head -1)
+
+          verdict=hold
+          reason=""
+          case "$title $body" in
+            *GHSA-*|*CVE-*|*vulnerab*) verdict=arm; reason="security update (advisory referenced) — green CI is the gate" ;;
+          esac
+          case ",$labels," in
+            *,security,*) verdict=arm; reason="security label — green CI is the gate" ;;
+            *,automerge,*) verdict=arm; reason="automerge label set by a human" ;;
+          esac
+          if [ "$verdict" = hold ]; then
+            if [ -z "$old" ] || [ -z "$new" ]; then
+              reason="cannot classify: no 'from X to Y' in title"
+            else
+              case "$om" in ''|*[!0-9]*) reason="non-numeric old version ($old)" ;; esac
+              case "$nm" in ''|*[!0-9]*) reason="non-numeric new version ($new)" ;; esac
+              if [ -n "$om" ] && [ -n "$nm" ]; then
+                if [ "$nm" -gt "$om" ]; then
+                  reason="major update ($old → $new)"
+                else
+                  verdict=arm; reason="non-major update ($old → $new)"
+                fi
+              fi
+            fi
+          fi
+          if [ "$verdict" != arm ]; then
+            echo "::notice::stage=held pr=$PR reason=$reason"
+            exit 0
+          fi
+
+          # Idle until protection with required checks exists (that lives in repo
+          # settings: ops/setup-repo-automation.sh or the browser checklist).
+          ctxjson=$(gh api "repos/$REPO/branches/main/protection/required_status_checks" 2>/dev/null || echo '{}')
+          contexts=$(printf '%s' "$ctxjson" | python3 -c '
+          import sys, json
+          try: d = json.load(sys.stdin)
+          except Exception: d = {}
+          if not isinstance(d, dict): d = {}
+          print(len(d.get("contexts") or d.get("checks") or []))')
+          case "$contexts" in ''|*[!0-9]*) contexts=0 ;; esac
+          if [ "$contexts" -lt 1 ]; then
+            echo "::notice::stage=idle pr=$PR reason=protection-unarmed (run ops/setup-repo-automation.sh)"
+            exit 0
+          fi
+
+          gh pr merge --auto --squash "$PR" --repo "$REPO"
+          echo "::notice::stage=armed pr=$PR reason=$reason (lands on green)"

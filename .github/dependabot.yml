@@ -15,6 +15,12 @@ updates:
     labels: ["dependencies"]
     open-pull-requests-limit: 5
 
+  # Tracks the Dockerfile bases (swift:5.6-focal build, ubuntu:focal runtime)
+  # and nothing else: dependabot's docker ecosystem reads Dockerfiles/Container
+  # files and Kubernetes YAML — it does NOT bump a workflow's `container:`
+  # image (dependabot-core #5819/#12463), so swift:6.1-jammy in ci.yml is a
+  # manual pin. docker-compose.yml is skipped on purpose: its only image is
+  # this repo's own local build (`swift-file-server:latest`), nothing to track.
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
@@ -28,8 +34,8 @@ updates:
     cooldown:
       default-days: 7
 
-  # No workflows yet — this entry activates the moment one exists (e.g. a CI
-  # that runs `swift test`, or a release pipeline building the Docker image).
+  # Requires at least one workflow file to manage; ci.yml exists since
+  # 2026-12-20 (an empty ecosystem fails the job, it does not idle).
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
@@ -40,3 +46,4 @@ updates:
     commit-message:
       prefix: "deps(ci)"
     labels: ["dependencies"]
+    open-pull-requests-limit: 5
