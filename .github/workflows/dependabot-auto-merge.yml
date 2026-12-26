@@ -3,21 +3,26 @@ name: Dependabot auto-merge
 # Full-auto tier for a PUBLIC repo (free plan allows branch protection + native
 # auto-merge here, unlike the private Presotto repos).
 #
-# Deliberately uses NO actions at all — no `uses:` lines. This account blocks
-# non-GitHub actions (that's what killed dependabot/fetch-metadata as a
-# startup_failure and swift-actions/setup-swift as a step failure), and a
-# zero-action job has nothing to approve and nothing to check out. Everything
-# runs through the preinstalled `gh` CLI against the REST API.
+# TRIGGER CHOICE: `workflow_run`, not `pull_request_target`. On this account
+# every pull_request_target attempt ended in "startup_failure" — with a
+# third-party action and with a rewritten zero-action one — while the same job
+# starts fine on push (50615123838) and on schedule. workflow_run also has
+# better timing: it fires when CI finishes, so we arm only after the gate is
+# green, and it runs base-branch code with no PR checkout.
 #
-# Merge only happens when ALL of: the PR is dependabot's; the bump is provably
-# non-major (or CVE-labelled); main is armed with required status checks; and
-# those checks go green — GitHub merges it itself, this workflow only arms it.
-# Anything we cannot classify is held for a human. Never exits non-zero for a
-# policy hold, so it can't email on every PR.
+# No actions are used at all. Data comes from the runner's preinstalled gh CLI
+# and is parsed with jq (gh's --jq echoed raw JSON on the runner; deeply
+# indented python heredocs are fragile inside a YAML block scalar).
+#
+# Merge happens only when ALL of: the PR is dependabot's; CI is green; the bump
+# is provably non-major (or CVE/automerge labelled); the default branch has
+# required status checks. Unclassifiable → held for a human. Policy holds exit 0
+# so the workflow can never email on every PR.
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
 
 permissions:
   contents: read
@@ -27,43 +32,81 @@ jobs:
   arm:
     name: auto-merge
     runs-on: ubuntu-latest
-    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
 
     steps:
-      - name: Arm auto-merge (squash) for non-major bumps
-        # PR titles/labels are attacker-controllable text: passed via env, never
-        # interpolated into the script body.
+      - name: Arm auto-merge (squash) for non-major dependabot bumps
+        # PR data arrives from the API into variables — never interpolated into
+        # the script body, so a crafted title cannot inject shell or log lines.
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-          TITLE: ${{ github.event.pull_request.title }}
-          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_PRS: ${{ toJSON(github.event.workflow_run.pull_requests) }}
         run: |
           set -eu
 
+          num() { case "$1" in ''|*[!0-9]*) echo 0 ;; *) echo "$1" ;; esac; }
+
+          # Stage notices: log downloads on this account need a token, but
+          # annotations are public — so the run reports how far it got.
+          echo "::notice::stage=start run=$RUN_ID"
+
+          # Prefer the event payload (no token scope needed); the REST link
+          # endpoint is not reachable with a workflow_run token here.
+          PR=$(printf '%s' "$RUN_PRS" | jq -r '.[0].number // empty' 2>/dev/null || echo '')
+          if [ -z "$PR" ]; then
+            PR=$(gh api "repos/$REPO/actions/runs/$RUN_ID/pulls" 2>/dev/null | jq -r '.[0].number // (.pull_requests[0].number) // empty' 2>/dev/null || echo '')
+          fi
+          case "$PR" in ''|*[!0-9]*)
+            echo "::notice::stage=idle reason=no linked PR"
+            exit 0 ;;
+          esac
+          echo "::notice::stage=linked pr=$PR"
+
+          # One call for all fields, then pick them out with jq.
+          meta=$(gh pr view "$PR" --repo "$REPO" --json author,title,labels,body 2>/dev/null || echo '{}')
+          author=$(printf '%s' "$meta" | jq -r '.author.login // empty' 2>/dev/null || echo '')
+          # gh reports bots as "app/dependabot"; REST says "dependabot[bot]".
+          author_norm=$(printf '%s' "$author" | sed -E 's#^app/##; s#\[bot\]$##')
+          if [ "$author_norm" != "dependabot" ]; then
+            echo "::notice::stage=idle pr=$PR reason=author=${author:-unknown}"
+            exit 0
+          fi
+
+          title=$(printf '%s' "$meta" | jq -r '.title // ""' 2>/dev/null | tr '\n\r' '  ' || echo '')
+          labels=$(printf '%s' "$meta" | jq -r '(.labels // [])[].name' 2>/dev/null | paste -sd, - || echo '')
+          body=$(printf '%s' "$meta" | jq -r '.body // ""' 2>/dev/null | head -c 4000 | tr '\n\r' '  ' || echo '')
+          echo "::notice::stage=classified pr=$PR labels=${labels:-none}"
+
           # Dependabot titles are machine-generated: "… from <old> to <new>".
-          # Compare the leading numeric component of each. Anything we can't
-          # read unambiguously (group PRs, commit/hash pins, empty majors) is a
-          # HOLD — never an arm. Every branch below sets $verdict explicitly.
-          old=$(printf '%s\n' "$TITLE" | sed -nE 's/.*[Ff]rom ([^ ]+) to ([^ ]+).*/\1/p')
-          new=$(printf '%s\n' "$TITLE" | sed -nE 's/.*[Ff]rom ([^ ]+) to ([^ ]+).*/\2/p')
+          # Anything unreadable (group PRs, hash pins, non-numeric majors) is a
+          # HOLD — never an arm.
+          old=$(printf '%s\n' "$title" | sed -nE 's/.*[Ff]rom ([^ ]+) to ([^ ]+).*/\1/p' | head -1)
+          new=$(printf '%s\n' "$title" | sed -nE 's/.*[Ff]rom ([^ ]+) to ([^ ]+).*/\2/p' | head -1)
           om=$(printf '%s' "$old" | sed -E 's/^v//; s/[^0-9].*$//' | head -1)
           nm=$(printf '%s' "$new" | sed -E 's/^v//; s/[^0-9].*$//' | head -1)
-          # newline-free tokens: title text must not be able to forge log markers
-          old=$(printf '%s' "$old" | head -1); new=$(printf '%s' "$new" | head -1)
 
           verdict=hold
           reason=""
-          case "$TITLE$LABELS" in
-            *security*|*Security*|*CVE*) verdict=arm; reason="security update — semver class irrelevant, checks still gate it" ;;
+          # Labels are unreliable on this account (repos have no custom labels,
+          # dependabot PRs arrive with labels=[]) — so CVE fixes are detected
+          # from the advisory markers dependabot always writes.
+          case "$title $body" in
+            *GHSA-*|*CVE-*|*vulnerab*) verdict=arm; reason="security update (advisory referenced) — green CI is the gate" ;;
+          esac
+          case ",$labels," in
+            *,security,*) verdict=arm; reason="security label — green CI is the gate" ;;
+            *,automerge,*) verdict=arm; reason="automerge label set by a human" ;;
           esac
           if [ "$verdict" = hold ]; then
             if [ -z "$old" ] || [ -z "$new" ]; then
               reason="cannot classify: no 'from X to Y' in title"
             else
-              case "$om" in ''|*[!0-9]*) reason="non-numeric old version ($old)"; om="" ;; esac
-              case "$nm" in ''|*[!0-9]*) reason="non-numeric new version ($new)"; nm="" ;; esac
+              case "$om" in ''|*[!0-9]*) reason="non-numeric old version ($old)" ;; esac
+              case "$nm" in ''|*[!0-9]*) reason="non-numeric new version ($new)" ;; esac
               if [ -n "$om" ] && [ -n "$nm" ]; then
                 if [ "$nm" -gt "$om" ]; then
                   reason="major update ($old → $new)"
@@ -73,22 +116,55 @@ jobs:
               fi
             fi
           fi
-
           if [ "$verdict" != arm ]; then
-            # A policy hold is not a failure: exit 0 so it never emails per PR.
-            echo "::notice::held for human review — $reason"
-            exit 0
-          fi
-          printf '%s\n' "$reason"
-
-          # Arm only where protection actually exists; otherwise this workflow
-          # is a no-op (the nightly local round is the merge engine).
-          contexts=$(gh api "repos/$REPO/branches/main/protection/required_status_checks" \
-            --jq '.contexts | length' 2>/dev/null || echo 0)
-          if [ "${contexts:-0}" -lt 1 ]; then
-            echo "::notice::main has no required status checks yet — auto-merge idle. Arm with ops/setup-repo-automation.sh"
+            echo "::notice::stage=held pr=$PR reason=$reason"
             exit 0
           fi
 
-          gh pr merge --auto --squash "$PR" --repo "$REPO"
-          echo "auto-merge armed for #$PR — it lands when the required checks turn green"
+          # Is the default branch actually gated? Legacy protection AND rulesets
+          # must both be consulted: rulesets (what this account uses) do not
+          # populate the legacy endpoint, so checking only that would idle here
+          # forever even with checks configured.
+          ctxjson=$(gh api "repos/$REPO/branches/main/protection/required_status_checks" 2>/dev/null || echo '{}')
+          contexts=$(num "$(printf '%s' "$ctxjson" | jq -r '((.contexts // .checks // []) | length)' 2>/dev/null || echo 0)")
+          src=protection
+          rscheck=0
+          rsreview=0
+          for id in $(gh api "repos/$REPO/rulesets?per_page=100" 2>/dev/null | jq -r '.[] | select(.enforcement=="active") | .id' 2>/dev/null || echo ''); do
+            rs=$(gh api "repos/$REPO/rulesets/$id" 2>/dev/null || echo '{}')
+            inc=$(printf '%s' "$rs" | jq -r '(.conditions.ref_name.include // []) | join(",")' 2>/dev/null || echo '')
+            case "$inc" in
+              ""|*~DEFAULT_BRANCH*|*main*) : ;;
+              *) continue ;;
+            esac
+            c=$(num "$(printf '%s' "$rs" | jq -r '[.rules[]? | select(.type=="required_status_checks") | ((.parameters.required_status_checks // []) | length)] | add // 0' 2>/dev/null || echo 0)")
+            r=$(num "$(printf '%s' "$rs" | jq -r '[.rules[]? | select(.type=="pull_request") | (.parameters.required_approving_review_count // 0)] | max // 0' 2>/dev/null || echo 0)")
+            rscheck=$((rscheck + c))
+            # `set -e` would abort on a false test used with &&: use an if.
+            if [ "$r" -gt "$rsreview" ]; then rsreview=$r; fi
+          done
+          if [ "$rscheck" -gt 0 ]; then
+            contexts=$((contexts + rscheck))
+            src=rulesets
+          fi
+
+          if [ "$contexts" -lt 1 ]; then
+            echo "::notice::stage=idle pr=$PR reason=no-required-checks (add the CI checks to the branch rules — ops/setup-repo-automation.sh --checklist)"
+            exit 0
+          fi
+
+          # A ruleset here also demands human review; say so, because "armed" is
+          # not "merged" and a silently waiting PR is confusing.
+          rsnote=""
+          if [ "$rsreview" -gt 0 ]; then
+            rsnote=" — NOTE: ruleset requires $rsreview approving review(s)"
+          fi
+
+          # Failing to arm is a settings gap, not a broken build → warning, exit 0.
+          if armout=$(gh pr merge --auto --squash "$PR" --repo "$REPO" 2>&1); then
+            echo "::notice::stage=armed pr=$PR required_checks=$contexts via=$src reason=$reason (lands on green)$rsnote"
+          else
+            echo "::warning::stage=arm-failed pr=$PR — $(printf '%s' "$armout" | head -1)"
+            echo "::warning::hint: enable Settings → General → 'Allow auto-merge' for this repo$rsnote"
+            exit 0
+          fi
