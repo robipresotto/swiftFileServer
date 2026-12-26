@@ -30,7 +30,7 @@ jobs:
     container:
       image: swift:6.1-jammy
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The runner mounts the workspace under a different uid than the
       # container's root user; without this git refuses to operate.
@@ -47,7 +47,7 @@ jobs:
     name: image
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The real gate for docker-ecosystem PRs: this repo's release vehicle
       # is the Dockerfile, so it must actually build (both stages).
